@@ -25,9 +25,11 @@ from kiosk_core.realtime_analyzer_client import RealtimeAnalyzerClient, derive_r
 from kiosk_core.models import FileSessionStartRequest, SessionStartRequest
 from kiosk_core.pipeline_latency import (
     AgentSpan, AsrSpan, GuardSpan, LlmSpan, McpSpan, PipelineLatencyStore,
-    RetrievalSpan, TemplateSpan, TtsSpan, TurnTrace, WallTimes, pipeline_store,
+    RetrievalSpan, TemplateSpan, TtsSpan, TurnTrace, WallTimes,
+    compute_playback_stalls, pipeline_store,
 )
 from kiosk_core.rag_client import RagClient
+from kiosk_core.service_device import resolve_device
 from kiosk_core.tts_client import TtsClient
 
 
@@ -46,6 +48,16 @@ _opener_failed_at: dict[tuple[str, str, str | None, str | None, str | None], flo
 # Set once a vlm_metrics write has failed, so the warning is emitted a single
 # time per process rather than on every turn of a benchmark run.
 _vlm_metrics_failure_logged = False
+
+
+def _wav_duration_seconds(path: str | Path) -> float | None:
+    """Return the playback duration of a WAV file, or None if unreadable."""
+    try:
+        with wave.open(str(path), "rb") as wav_in:
+            rate = wav_in.getframerate()
+            return wav_in.getnframes() / rate if rate else None
+    except (OSError, EOFError, wave.Error):
+        return None
 
 
 def _render_opener(
@@ -430,9 +442,23 @@ def _looks_complete(text: str, min_words: int) -> bool:
     words = _ENDPOINT_WORD_RE.sub("", raw.lower()).split()
     if len(words) < min_words:
         return False
+    # A question that opens with its own object ("what desserts do you
+    # have", "which pizzas do you have", "how many calories does it have")
+    # is finished when it ends on have/has: the wh-word already filled the
+    # slot that "have" leaves open in "do you have ...".
+    if words[-1] in _QUESTION_HAVE_TAILS and _opens_with_object_question(words):
+        return True
     # Whisper punctuates fragments with "?" and ".", so punctuation cannot
     # rescue a dangling word — judge on the final word itself.
     return words[-1] not in _INCOMPLETE_TAIL_WORDS
+
+
+_QUESTION_HAVE_TAILS = frozenset(("have", "has"))
+
+
+def _opens_with_object_question(words: list[str]) -> bool:
+    """True when the words open with "what", "which" or "how many"."""
+    return bool(words) and (words[0] in ("what", "which") or words[:2] == ["how", "many"])
 
 
 def _endpoint_stability_key(text: str) -> str:
@@ -619,6 +645,8 @@ class BaseAudioSession:
         self.error: str | None = None
         self.transcript_parts: list[str] = []
         self.response_parts: list[str] = []
+        # Menu category the screen should show for this turn (category questions).
+        self.show_category: str | None = None
         self.tts_audio_segments: list[dict[str, object]] = []
         self.tts_errors: list[str] = []
         # Segments can finish synthesis out of order when
@@ -631,6 +659,10 @@ class BaseAudioSession:
         # until every lower index has already been published.
         self._tts_next_publish_index = 1
         self._tts_pending_publish: dict[int, dict[str, object]] = {}
+        # Playback-stall KPI inputs: WAV duration per sentence index, and
+        # (published_monotonic_s, duration_s) per segment in playback order.
+        self._tts_segment_durations: dict[int, float | None] = {}
+        self._tts_playback_timeline: list[tuple[float, float | None]] = []
         self.stop_requested_at: datetime | None = None
 
         # ── Primary-speaker lock-on ────────────────────────────────────────────
@@ -1070,6 +1102,7 @@ class BaseAudioSession:
                 "transcript_parts": list(self.transcript_parts),
                 "response": response_text,
                 "response_parts": list(self.response_parts),
+                "show_category": self.show_category,
                 "tts_audio_segments": [dict(segment) for segment in self.tts_audio_segments],
                 "tts_errors": list(self.tts_errors),
             }
@@ -1446,6 +1479,21 @@ class BaseAudioSession:
                         _endpoint_candidate_transcript = (
                             f"{_endpoint_candidate_transcript} {_preview_text}".strip()
                         )
+                        # Low-latency mode has no intermediate commit, so the
+                        # committed_text_since() path below never runs. A
+                        # preview sent after the last speech frame is just as
+                        # final: trust it without the stability window. Only
+                        # after the adaptive-pause flush, the same gate as the
+                        # commit path: a routine preview that lands in the short
+                        # gap between list items ("a Double Chicken Tower, ...
+                        # and a Cold Coffee") is not the end of the turn.
+                        if (
+                            _adaptive_flushed
+                            and _analyzer_low_latency_requested()
+                            and self.realtime_client.low_latency_active()
+                            and self.realtime_client.preview_text_since(self._t_last_speech_frame)
+                        ):
+                            _committed_final = True
                     elif _adaptive_flushed:
                         _committed_text = self.realtime_client.committed_text_since(
                             self._t_last_speech_frame
@@ -2004,6 +2052,7 @@ class BaseAudioSession:
             destination = self._session_output_dir / "response_000.wav"
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, destination)
+            opener_duration_s = _wav_duration_seconds(destination)
             with self._lock:
                 if self._t_first_audio is None:
                     self._t_first_audio = time.monotonic()
@@ -2013,6 +2062,7 @@ class BaseAudioSession:
                     # voice_to_voice_answer_ms for the pipeline figure.
                     self._first_audio_was_opener = True
                 self._t_last_tts = time.monotonic()
+                self._tts_playback_timeline.append((self._t_last_tts, opener_duration_s))
                 self.tts_audio_segments.append(
                     {
                         "index": 0,
@@ -2079,6 +2129,9 @@ class BaseAudioSession:
                     _mcp_calls = token.get("_mcp_calls", 0)
                     _guard_ms = token.get("_guard_ms")
                     _template_ms = token.get("_template_ms")
+                    if token.get("_show_category"):
+                        with self._lock:
+                            self.show_category = str(token["_show_category"])
                     continue
 
                 with self._lock:
@@ -2295,6 +2348,13 @@ class BaseAudioSession:
             for tc in tool_calls
         )
 
+        with self._lock:
+            playback_timeline = list(self._tts_playback_timeline)
+        stalls = compute_playback_stalls(
+            playback_timeline, config.DEFAULT_PLAYBACK_STALL_THRESHOLD_MS
+        )
+        stall_count, stall_total_ms, stall_max_ms = stalls or (None, None, None)
+
         trace = TurnTrace(
             turn_id=self.session_id,
             conversation_id=self.agent_session_id,
@@ -2318,9 +2378,15 @@ class BaseAudioSession:
                 playback_to_endpoint_decision_ms=playback_to_endpoint_decision_ms,
                 endpoint_shortcut_fired=self._endpoint_shortcut_fired,
                 vad_backend=self._vad_backend,
+                playback_stall_count=stall_count,
+                playback_stall_total_ms=stall_total_ms,
+                playback_stall_max_ms=stall_max_ms,
             ),
             asr=AsrSpan(
                 ms=asr_ms,
+                device=resolve_device(
+                    self.request.analyzer_url, config.ANALYZER_MODEL_INFO_URL,
+                ),
                 chunks=self._asr_chunks,
                 final_flush_skipped=self._final_flush_skipped,
                 transcription_latency_ms=transcription_latency_ms,
@@ -2345,6 +2411,7 @@ class BaseAudioSession:
             ),
             tts=TtsSpan(
                 ms=tts_ms,
+                device=resolve_device(self.request.tts_url, config.TTS_MODEL_INFO_URL),
                 segments=self._tts_segment_count,
                 overlapped_with_agent=True,
                 ttfb_ms=tts_ttfb_ms,
@@ -2594,7 +2661,9 @@ class BaseAudioSession:
                         self._apply_tts_gain(output_path)
                     if opener_key is not None:
                         self._admit_to_opener_cache(opener_key, output_path, sentence)
+                segment_duration_s = _wav_duration_seconds(output_path)
                 with self._lock:
+                    self._tts_segment_durations[sentence_index] = segment_duration_s
                     self._t_last_tts = time.monotonic()
                     # First segment that carries the ANSWER (the opener is
                     # index 0 and is written by _emit_opener, never here).
@@ -2664,9 +2733,14 @@ class BaseAudioSession:
         def _flush() -> None:
             self._tts_pending_publish[sentence_index] = segment
             while self._tts_next_publish_index in self._tts_pending_publish:
-                pending = self._tts_pending_publish.pop(self._tts_next_publish_index)
+                index = self._tts_next_publish_index
+                pending = self._tts_pending_publish.pop(index)
                 if pending is not None:
                     self.tts_audio_segments.append(pending)
+                    # Playable from now: earlier indices are all published.
+                    self._tts_playback_timeline.append(
+                        (time.monotonic(), self._tts_segment_durations.get(index))
+                    )
                 self._tts_next_publish_index += 1
 
         if _locked:
@@ -3148,6 +3222,10 @@ class BaseAudioSession:
                         "[CHUNK] session=%s | low-latency mode: no intermediate commit",
                         self.session_id,
                     )
+                    # Ask for a fresh preview instead. Sent after this chunk's
+                    # frames, so it covers the customer's last word and the
+                    # endpoint check can trust it at once (preview_text_since).
+                    self.realtime_client.preview()
                     return
                 elif (
                     not _low_latency

@@ -39,9 +39,10 @@ DEFAULT_ANALYZER_STREAMING_ENABLED = os.getenv(
 # build with the mode. The kiosk changes its commits only after the analyzer
 # confirms the mode, so an older analyzer keeps today's behaviour. Not
 # requested while KIOSK_CORE_DIARIZATION_ENABLED is true, because the
-# analyzer applies the mode only with diarization off. Default off.
+# analyzer applies the mode only with diarization off. Default on: the
+# pinned audio-analyzer (edge-ai-libraries 62468e8) has the mode.
 DEFAULT_ANALYZER_LOW_LATENCY_ENABLED = os.getenv(
-    "KIOSK_CORE_ANALYZER_LOW_LATENCY_ENABLED", "false"
+    "KIOSK_CORE_ANALYZER_LOW_LATENCY_ENABLED", "true"
 ).lower() not in ("false", "0", "no")
 
 # Hands-free browser sessions stream raw int16 PCM frames over a persistent
@@ -218,6 +219,18 @@ DEFAULT_TTS_TRIM_ENABLED = os.getenv("KIOSK_CORE_TTS_TRIM_ENABLED", "true").lowe
 # concurrent requests than the backend has workers to serve without queueing.
 DEFAULT_TTS_WORKER_CONCURRENCY = max(
     1, int(os.getenv("KIOSK_CORE_TTS_WORKER_CONCURRENCY", "2"))
+)
+
+# ── Playback-stall KPI ─────────────────────────────────────────────────────
+# A playback stall is dead air in the middle of a reply: the next TTS segment
+# was not published by the time the previous one would have finished playing
+# (ideal client: plays each segment as soon as it is published, back to back).
+# Gaps at or below this threshold are treated as normal pacing and not counted.
+# V2V only measures the first sound, so a reply that opens with the cached
+# opener and then stalls for seconds before the answer still reports a good
+# V2V; wall.playback_stall_* makes that visible.
+DEFAULT_PLAYBACK_STALL_THRESHOLD_MS = float(
+    os.getenv("KIOSK_CORE_PLAYBACK_STALL_THRESHOLD_MS", "150")
 )
 
 # ── Speech normalization ───────────────────────────────────────────────────
@@ -727,7 +740,14 @@ DEFAULT_ENDPOINT_MIN_WORDS = int(os.getenv("KIOSK_CORE_ENDPOINT_MIN_WORDS", "3")
 # which refuses to call a transcript finished when it ends on a word that
 # demands a continuation. The fixture benchmark reports early_commit_count so
 # this rate is tracked rather than assumed to be zero.
-DEFAULT_ENDPOINT_STABLE_SECONDS = float(os.getenv("KIOSK_CORE_ENDPOINT_STABLE_SECONDS", "0.2"))
+#
+# Raised to 0.3 (2026-11). With the analyzer's low-latency mode on, the preview
+# carries the whole sentence, so the stability check sees the full text sooner
+# and could end a turn in the ~400 ms gap between list items ("a Double
+# Chicken Tower, ... and a Cold Coffee"). On the 80-case paired set, 0.3 removed
+# that cut and kept the cut-off count equal to the low-latency-off baseline;
+# the order script p50 did not move and the menu script p50 rose by ~140 ms.
+DEFAULT_ENDPOINT_STABLE_SECONDS = float(os.getenv("KIOSK_CORE_ENDPOINT_STABLE_SECONDS", "0.3"))
 DEFAULT_MAX_SESSION_SECONDS = float(os.getenv("KIOSK_CORE_MAX_SESSION_SECONDS", "20.0"))
 DEFAULT_SILENCE_THRESHOLD = int(os.getenv("KIOSK_CORE_SILENCE_THRESHOLD", "900"))
 
@@ -861,6 +881,16 @@ DEFAULT_SILERO_VAD_THRESHOLD = float(os.getenv("KIOSK_CORE_SILERO_VAD_THRESHOLD"
 # contending with the ASR/LLM/TTS pipelines' own thread pools.
 DEFAULT_SILERO_VAD_INTRA_OP_THREADS = int(os.getenv("KIOSK_CORE_SILERO_VAD_INTRA_OP_THREADS", "1"))
 DEFAULT_HTTP_TIMEOUT_SECONDS = float(os.getenv("KIOSK_CORE_HTTP_TIMEOUT_SECONDS", "300.0"))
+
+# Inference-device reporting on TurnTrace (asr.device / tts.device).
+# The device is read from each service's GET /v1/model-info. When the
+# override is empty the URL is derived from the session's analyzer/TTS URL
+# (same scheme://host:port, path /v1/model-info). A failed lookup is recorded
+# as "UNKNOWN" -- never as a guessed device.
+ANALYZER_MODEL_INFO_URL = os.getenv("KIOSK_CORE_ANALYZER_MODEL_INFO_URL", "")
+TTS_MODEL_INFO_URL = os.getenv("KIOSK_CORE_TTS_MODEL_INFO_URL", "")
+MODEL_INFO_CACHE_TTL_SECONDS = float(os.getenv("KIOSK_CORE_MODEL_INFO_CACHE_TTL_SECONDS", "60.0"))
+MODEL_INFO_TIMEOUT_SECONDS = float(os.getenv("KIOSK_CORE_MODEL_INFO_TIMEOUT_SECONDS", "2.0"))
 
 # Wake-word activation (openwakeword)
 WAKEWORD_ENABLED = os.getenv("KIOSK_CORE_WAKEWORD_ENABLED", "false").lower() not in ("false", "0", "no")
